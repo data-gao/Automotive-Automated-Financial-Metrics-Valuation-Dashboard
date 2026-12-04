@@ -22,13 +22,24 @@ from src.dcf_engine import (
 )
 from src.ingestion import run_ingestion
 from src.metrics import compute_historical_metrics, compute_peer_metrics
+from src.ml_engine import (
+    build_ml_feature_dataset,
+    run_direction_classifier,
+    run_peer_clustering,
+    run_valuation_regression,
+)
 from src.visuals import (
+    plot_backtest_curve,
+    plot_confusion_matrix_heatmap,
     plot_dcf_sensitivity_heatmap,
     plot_dcf_valuation_bridge,
+    plot_feature_importance,
     plot_historical_trends,
+    plot_pca_clusters,
     plot_profitability_vs_rd,
     plot_roic_vs_leverage,
     plot_valuation_multiples,
+    plot_valuation_regression,
 )
 
 st.set_page_config(
@@ -40,22 +51,24 @@ st.set_page_config(
 
 
 @st.cache_data(ttl=3600)
-def load_cached_data() -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+def load_cached_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
     """Load processed parquet/csv datasets and metadata from disk."""
     summary_path = PROCESSED_DATA_DIR / "peers_summary.parquet"
     hist_path = PROCESSED_DATA_DIR / "historical_financials.parquet"
+    prices_path = PROCESSED_DATA_DIR / "market_prices.parquet"
     meta_path = PROCESSED_DATA_DIR / "metadata.json"
 
     if not summary_path.exists():
-        return pd.DataFrame(), pd.DataFrame(), {}
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), {}
 
     summary_df = pd.read_parquet(summary_path)
     hist_df = pd.read_parquet(hist_path) if hist_path.exists() else pd.DataFrame()
+    prices_df = pd.read_parquet(prices_path) if prices_path.exists() else pd.DataFrame()
     meta = {}
     if meta_path.exists():
         with meta_path.open("r", encoding="utf-8") as f:
             meta = json.load(f)
-    return summary_df, hist_df, meta
+    return summary_df, hist_df, prices_df, meta
 
 
 def main() -> None:
@@ -65,7 +78,7 @@ def main() -> None:
         "| Built for M&A, Equity Research & Corporate Strategy"
     )
 
-    summary_raw, hist_raw, meta = load_cached_data()
+    summary_raw, hist_raw, prices_raw, meta = load_cached_data()
 
     # Sidebar Controls
     with st.sidebar:
@@ -144,11 +157,12 @@ def main() -> None:
     col4.metric("Median EV / EBITDA", f"{med_ev_ebitda:.1f}x")
 
     # Main Tabs
-    tab_comps, tab_trends, tab_dcf, tab_data = st.tabs(
+    tab_comps, tab_trends, tab_dcf, tab_ml, tab_data = st.tabs(
         [
             "📊 Trading Comps & Ratios",
             "📈 Historical Trajectories",
             "🧮 DCF & Sensitivity Engine",
+            "🤖 ML Quant & Direction",
             "📑 Raw Normalized Data",
         ]
     )
@@ -424,7 +438,163 @@ def main() -> None:
             )
 
     # ------------------------------------------------------------------
-    # TAB 4: Raw Normalized Data & FX Matrix
+    # TAB 4: ML Quant & Return Direction Classifier
+    # ------------------------------------------------------------------
+    with tab_ml:
+        st.subheader("1. Stock Direction & Relative Alpha Classification")
+        st.caption(
+            "Strictly causal technical indicators (SMA 5/20/60, RSI-14, Volume Ratio, 20D Volatility) "
+            "+ cross-sectional fundamentals evaluated on an out-of-sample chronological split (75% Train / 25% Test)."
+        )
+
+        if prices_raw.empty:
+            st.warning(
+                "No daily OHLCV price history found in `data/processed/market_prices.parquet`. "
+                "Click **Refresh Live Market Data (yfinance)** in the sidebar or run `python -m src.ingestion`."
+            )
+        else:
+            mc1, mc2, mc3 = st.columns(3)
+            target_choice = mc1.selectbox(
+                "Prediction Target (y)",
+                options=[
+                    "Next-Day Direction (Up / Down)",
+                    "5-Day Alpha (Outperform VT Benchmark)",
+                ],
+                index=0,
+            )
+            target_col = (
+                "target_next_day_up"
+                if target_choice.startswith("Next-Day")
+                else "target_5d_outperform"
+            )
+            scope_options = ["All Peers (Pooled)"] + df["ticker"].tolist()
+            scope_choice = mc2.selectbox("Training Universe", options=scope_options, index=0)
+            include_fund_feats = mc3.checkbox(
+                "Include Fundamental Features",
+                value=True,
+                help="Combines EBITDA Margin, R&D Intensity, ROIC, EV/Sales, and Net Debt/EBITDA in pooled mode.",
+            )
+
+            try:
+                feat_df = build_ml_feature_dataset(prices_raw, df)
+                clf_res = run_direction_classifier(
+                    feat_df,
+                    target_col=target_col,
+                    ticker_filter=scope_choice,
+                    include_fundamentals=include_fund_feats,
+                )
+
+                s1, s2, s3 = st.columns(3)
+                s1.metric("Chronological Split Date", clf_res.split_date)
+                s2.metric("Train Samples", f"{clf_res.train_size:,}")
+                s3.metric("Out-of-Sample Test Samples", f"{clf_res.test_size:,}")
+
+                st.markdown("**Out-of-Sample Model Comparison**")
+                st.dataframe(
+                    clf_res.metrics_table.style.format(
+                        {
+                            "Accuracy": "{:.2%}",
+                            "F1-Score": "{:.3f}",
+                            "Precision": "{:.3f}",
+                            "Recall": "{:.3f}",
+                            "ROC-AUC": "{:.3f}",
+                        }
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+                m_col1, m_col2 = st.columns(2)
+                with m_col1:
+                    cm_model = st.selectbox(
+                        "Inspect Confusion Matrix for Model",
+                        options=list(clf_res.confusion_matrices.keys()),
+                        index=min(1, len(clf_res.confusion_matrices) - 1),
+                    )
+                    st.plotly_chart(
+                        plot_confusion_matrix_heatmap(clf_res.confusion_matrices[cm_model], cm_model),
+                        use_container_width=True,
+                    )
+                with m_col2:
+                    st.plotly_chart(
+                        plot_feature_importance(clf_res.feature_importance),
+                        use_container_width=True,
+                    )
+
+                st.plotly_chart(
+                    plot_backtest_curve(clf_res.backtest_df),
+                    use_container_width=True,
+                )
+
+                if not clf_res.latest_signals.empty:
+                    st.markdown("**Latest Trading Day Live Signal Probabilities**")
+                    sig_disp = clf_res.latest_signals.copy()
+                    st.dataframe(
+                        sig_disp.style.format(
+                            {
+                                "close": "{:,.2f}",
+                                "rsi_14": "{:.1f}",
+                                "ret_5d": "{:+.2%}",
+                                "prob_positive": "{:.1%}",
+                            }
+                        ),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Classification pipeline could not run: {exc}")
+
+        st.divider()
+        st.subheader("2. Unsupervised Peer Clustering (K-Means + PCA)")
+        try:
+            n_clust_opt = st.slider("Number of Clusters (k)", min_value=2, max_value=5, value=3)
+            cluster_df, sil_df, explained = run_peer_clustering(df, n_clusters=n_clust_opt)
+            cl1, cl2 = st.columns([2, 1])
+            with cl1:
+                st.plotly_chart(
+                    plot_pca_clusters(cluster_df, explained),
+                    use_container_width=True,
+                )
+            with cl2:
+                st.markdown("**Silhouette Score by k**")
+                st.dataframe(
+                    sil_df.style.format({"silhouette_score": "{:.3f}"}),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+                st.markdown("**Cluster Assignments**")
+                st.dataframe(
+                    cluster_df[["ticker", "name", "cluster"]].sort_values("cluster"),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+        except Exception as exc:  # noqa: BLE001
+            st.info(f"Clustering requires at least 4 peers with valid financial ratios ({exc}).")
+
+        st.divider()
+        st.subheader("3. Cross-Sectional Fundamental Valuation Regression (LOOCV)")
+        try:
+            reg_target = st.selectbox(
+                "Target Valuation Multiple",
+                options=["ev_to_sales", "ev_to_ebitda"],
+                index=0,
+            )
+            reg_df, reg_metrics = run_valuation_regression(df, target_multiple=reg_target)
+            r1, r2, r3, r4 = st.columns(4)
+            r1.metric("Ridge LOOCV MAE", f"{reg_metrics['ridge_loocv_mae']:.2f}x")
+            r2.metric("Ridge LOOCV R²", f"{reg_metrics['ridge_loocv_r2']:.2f}")
+            r3.metric("RF LOOCV MAE", f"{reg_metrics['rf_loocv_mae']:.2f}x")
+            r4.metric("RF LOOCV R²", f"{reg_metrics['rf_loocv_r2']:.2f}")
+
+            st.plotly_chart(
+                plot_valuation_regression(reg_df, reg_target),
+                use_container_width=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            st.info(f"Regression requires at least 5 peers with valid multiples ({exc}).")
+
+    # ------------------------------------------------------------------
+    # TAB 5: Raw Normalized Data & FX Matrix
     # ------------------------------------------------------------------
     with tab_data:
         st.subheader(f"Normalized Dataset ({target_ccy}) & Spot FX Snapshot")

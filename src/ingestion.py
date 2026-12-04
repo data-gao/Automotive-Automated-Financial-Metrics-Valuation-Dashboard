@@ -285,6 +285,36 @@ class YFinanceIngestionPipeline(BaseIngestionPipeline):
         return summary, historical_rows
 
 
+def fetch_daily_market_prices(
+    tickers: List[str],
+    benchmark: str = "VT",
+    period: str = "2y",
+) -> pd.DataFrame:
+    """Fetch 2-year daily Close & Volume for all peers and the market benchmark."""
+    all_tickers = list(dict.fromkeys(tickers + [benchmark]))
+    frames: List[pd.DataFrame] = []
+    for symbol in all_tickers:
+        try:
+            hist = yf.Ticker(symbol).history(period=period)
+            if hist.empty:
+                continue
+            df_t = hist[["Close", "Volume"]].reset_index()
+            date_col = df_t.columns[0]
+            df_t["date"] = pd.to_datetime(df_t[date_col]).dt.tz_localize(None).dt.normalize()
+            df_t["ticker"] = symbol
+            df_t = df_t[["date", "ticker", "Close", "Volume"]].rename(
+                columns={"Close": "close", "Volume": "volume"}
+            )
+            frames.append(df_t.dropna(subset=["close"]))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Daily price fetch failed for %s: %s", symbol, exc)
+
+    if not frames:
+        return pd.DataFrame(columns=["date", "ticker", "close", "volume"])
+    out = pd.concat(frames, ignore_index=True)
+    return out.sort_values(["ticker", "date"]).reset_index(drop=True)
+
+
 def run_ingestion(
     categories: Optional[List[str]] = None,
     include_disabled: bool = False,
@@ -318,11 +348,17 @@ def run_ingestion(
         hist_df.to_parquet(output_dir / "historical_financials.parquet", index=False)
         hist_df.to_csv(output_dir / "historical_financials.csv", index=False)
 
+    ticker_list = summary_df["ticker"].tolist() if not summary_df.empty else []
+    prices_df = fetch_daily_market_prices(ticker_list)
+    if not prices_df.empty:
+        prices_df.to_parquet(output_dir / "market_prices.parquet", index=False)
+
     metadata = {
         "last_updated_utc": datetime.now(timezone.utc).isoformat(),
         "fx_to_eur": fx_to_eur,
         "peer_count": len(summary_df),
-        "tickers": summary_df["ticker"].tolist() if not summary_df.empty else [],
+        "tickers": ticker_list,
+        "price_rows": len(prices_df),
     }
     with (output_dir / "metadata.json").open("w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2)
